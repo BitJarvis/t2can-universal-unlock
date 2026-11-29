@@ -676,6 +676,7 @@ static void canTaskTwai(void* arg) {
       // Only standard 11-bit DATA frames may reach Tesla decoders or TX paths.
       if (!canUsbPassive() && !f.extd && !f.rtr) {
         canTxMarkFresh(CAN_TX_FRESH_VH);
+        tlsNrObserveCanBWakeGap(previousCanBFrameMs, frameNow);
         bootCaptureObserveVhFrame(f.identifier, f.data_length_code);
         researchCaptureObserveVh((uint16_t)f.identifier, f.data_length_code, f.data);
         driverMonitorCaptureObserve(DRIVER_MONITOR_BUS_B, (uint16_t)f.identifier, f.data_length_code, f.data);
@@ -726,7 +727,10 @@ static void canTaskTwai(void* arg) {
           }
           break;
         case 0x331:
-          if (activeCanBIsChassis()) doInjectTlsscRestore(f);
+          if (activeCanBIsChassis()) {
+            doInjectTlsscRestore(f);
+            tlsNrObserve331(f);
+          }
           break;
         // Model YL/public-DBC reference: UI_driverAssistMapData road context.
         case 0x238:
@@ -781,6 +785,7 @@ static void canTaskTwai(void* arg) {
                                      CAN_TASK_STAGE_SERVICE,
                                      (uint32_t)millis());
     refreshSummonState();
+    tlsNrTick();
     driverWindowLabServiceTick();
     preheatRuntimeTick();
     if (!activeProfileIsModelS2017()) r79TransportTick();

@@ -40,6 +40,7 @@
 #include "lab_fonts.h"
 #include "dashboard_icon.h"
 #include "mcp2518fd_can_a_pure.h"
+#include "tlssc_replay_pure.h"
 #include "vehicle_profile.h"
 #include "summon_state_pure.h"
 #include "auto_blinker_pure.h"
@@ -77,6 +78,7 @@
 #include "driver_monitor_capture.h"
 #include "s3xy_ble.h"
 #include "can_core.h"
+#include "tlssc_replay.h"
 #include "can_busoff_persistence.h"
 #include "vehicle_logic.h"
 #include "continuous_ap_runtime.h"
@@ -212,6 +214,7 @@ void setup() {
   nvsSchemaRead();
   (void)(featureConfigMigrateToSchema2() && featureConfigMigrateToSchema3());
   featureCfgLoad();
+  tlsNrLoad();
   continuousApControlLoad();
   nagCfgLoad();
   summonCfgLoad();

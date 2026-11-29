@@ -3095,6 +3095,11 @@ static void httpFeatureStatus() {
   server.send(200, "application/json", v3FeaturePolicyJson());
 }
 
+// 纯只读 TLSSC 0x331 免重启补发诊断接口（NVS 落盘在 webTask 主循环异步节流执行，GET 零写盘副作用）
+static void httpTlsscReplayStatus() {
+  server.send(200, "application/json", tlsNrStatusJson());
+}
+
 static void httpProfileSelect() {
   if (vehicleProfileNvsError) {
     server.send(503, "application/json", "{\"ok\":false,\"error\":\"nvs unavailable; factory reset required\"}");
@@ -5881,6 +5886,7 @@ static bool resetRuntimeStats() {
   canARxDiagnosticsResetPure(canARxDiagnostics);
   canATraceReset();
   canBTraceReset();
+  tlsNrResetRuntimeStats();
 
   runtimeStatsResetCount++;
   runtimeStatsLastResetMs = (uint32_t)millis();
@@ -6125,6 +6131,7 @@ static void webTask(void *arg) {
     server.on("/api/lab/driver-window/stats", HTTP_GET, httpDriverWindowLabStats);
     server.on("/api/lab/driver-window/open", HTTP_POST, httpDriverWindowLabOpen);
     server.on("/api/features/status", HTTP_GET, httpFeatureStatus);
+    server.on("/api/tlssc-replay/status", HTTP_GET, httpTlsscReplayStatus);
     server.on("/api/features/door-cancel", HTTP_POST, httpFeatureDoorCancel);
     server.on("/api/features/ap-drive-profile", HTTP_POST, httpFeatureApDriveProfile);
     server.on("/api/features/banned", HTTP_POST, httpFeatureBanned);
@@ -6199,6 +6206,7 @@ static void webTask(void *arg) {
 
   for (;;) {
     server.handleClient();
+    tlsNrPersistenceService((uint32_t)millis());
     webBeat++;
     vTaskDelay(1);
   }
