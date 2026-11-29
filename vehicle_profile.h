@@ -544,10 +544,40 @@ static bool vehicleProfileLoadFromNvs() {
   return true;
 }
 
+#ifndef T2CAN_CAN_A_FD
+#define T2CAN_CAN_A_FD 0
+#endif
+
+#if T2CAN_CAN_A_FD
+#ifndef T2CAN_CAN_USB_SAVE_MODE_DEFINED
+#define T2CAN_CAN_USB_SAVE_MODE_DEFINED 1
+static bool canUsbSaveMode(bool passive) {
+  Preferences prefs;
+  if (!prefs.begin("usblog", false)) return false;
+  const bool ok = prefs.putBool("passive", passive) == 1 &&
+                  prefs.getBool("passive", !passive) == passive;
+  prefs.end();
+  return ok;
+}
+#endif
+#endif
+
 static bool vehicleProfileSave(uint8_t id, uint8_t topology, uint8_t requestedTurn) {
   if (!vehicleProfileTopologyValid(id, topology)) return false;
   const TurnSignalVariant turn = vehicleProfileResolvedTurn(id, topology, requestedTurn);
   if (!vehicleProfileTurnValid(id, topology, turn)) return false;
+
+#if T2CAN_CAN_A_FD
+  // 闭环审查问题 #3：FD 板首次保存车型（或缺少显式 passive 键）时同步持久化 passive=true，
+  // 保证重启后从上电第一瞬间起 CAN A(0x03) 与 CAN B(LISTEN_ONLY) 双路处于硬件只听态。
+  CheckedPreferences usbCheck;
+  if (!usbCheck.begin("usblog", true)) return false;
+  const bool hasExplicitBusMode = usbCheck.isKey("passive");
+  const bool usbCheckOk = usbCheck.ok();
+  usbCheck.end();
+  if (!usbCheckOk) return false;
+  if (!hasExplicitBusMode && !canUsbSaveMode(true)) return false;
+#endif
 
   Preferences p;
   if (!p.begin(VEHICLE_PROFILE_NAMESPACE, false)) return false;

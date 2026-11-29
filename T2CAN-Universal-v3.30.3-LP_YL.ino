@@ -39,6 +39,8 @@
 #include "index_html.h"
 #include "lab_fonts.h"
 #include "dashboard_icon.h"
+#include "mcp2518fd_can_a_pure.h"
+#include "tlssc_replay_pure.h"
 #include "vehicle_profile.h"
 #include "summon_state_pure.h"
 #include "auto_blinker_pure.h"
@@ -76,6 +78,7 @@
 #include "driver_monitor_capture.h"
 #include "s3xy_ble.h"
 #include "can_core.h"
+#include "tlssc_replay.h"
 #include "can_busoff_persistence.h"
 #include "vehicle_logic.h"
 #include "continuous_ap_runtime.h"
@@ -86,6 +89,9 @@
 
 void setup() {
   bootTime = millis();
+#if T2CAN_CAN_A_FD
+  (void)mcp2518fdAnchorFirmwareSignature();
+#endif
   Serial.begin(115200);
   canUsbLoadMode();
   setCanTxAdministrativeHold(false);
@@ -168,6 +174,13 @@ void setup() {
     }
   }
 
+#if T2CAN_CAN_A_FD
+  // 启动期完成 NVS 初始化、首次迁移擦除或 Keep-BLE 重置恢复后重新同步总线只听状态与发送屏障，
+  // 确保任何擦除/恢复路径后 canUsbPassiveMode 与 canTxAdministrativeHold 均与当前 NVS 100% 一致
+  canUsbLoadMode();
+  setCanTxAdministrativeHold(false);
+#endif
+
   canTxBarrierMutex = xSemaphoreCreateMutex();
   if (!canTxBarrierMutex) {
     T2CAN_SERIAL_PRINTLN("CAN TX recovery barrier allocation failed! Rebooting...");
@@ -201,6 +214,7 @@ void setup() {
   nvsSchemaRead();
   (void)(featureConfigMigrateToSchema2() && featureConfigMigrateToSchema3());
   featureCfgLoad();
+  tlsNrLoad();
   continuousApControlLoad();
   nagCfgLoad();
   summonCfgLoad();
@@ -247,6 +261,124 @@ void setup() {
   // Existing per-feature validity gates still control every injection/TX path.
   T2CAN_SERIAL_PRINTLN("Driver-wake power detected. Starting CAN init immediately...");
 
+#if T2CAN_CAN_A_FD
+  // ══ LILYGO T-2CAN FD (H784-A) 安全启动序列 ══
+  // 闭环审查问题 #6/#8/#10/#15：
+  // 1. 严禁将 GPIO9(MCP2515_RST) 设为 OUTPUT 或翻转；
+  // 2. 一旦进入 CAN 初始化序列（触碰硬件前）立即置位 canMaintenanceObservedCanRuntime=true 与
+  //    canTwaiNeverInstalledOnBoot=true，严禁借用 setupOnly 掩盖已触碰硬件的历史事实，严格区分
+  //    never_installed / partial_init_quiesced / stop_unconfirmed 三态；
+  // 3. 任一阶段 CAN A / CAN B / 任务启动失败时，严禁调用 restartT2CanSafely() 陷入维护死循环，
+  //    改为“就地安全驻留 (In-Place Safe Park)”：停机清理已触碰外设并核验静默确认态、保留 NVS 车型配置、
+  //    内存置 vehicleProfileSetupMode=true + canTxAdministrativeHold=true，仅拉起 webTask 供诊断与离车救砖。
+  canMaintenanceObservedCanRuntime = true;
+  canTwaiNeverInstalledOnBoot = true;
+  const auto enterInPlaceSafePark = [](Mcp2518fdBootParkReason reason, bool allQuiesced) {
+    mcpReady = false;
+    twaiReady = false;
+    canMaintenanceObservedCanRuntime = true;
+    setCanTxAdministrativeHold(true);
+    vehicleProfileSetupMode = true;
+    Can_A.recordInPlaceSafePark(reason, allQuiesced);
+    BaseType_t retParkWeb = xTaskCreatePinnedToCore(webTask, "web", 8192, nullptr, 1, &webTaskHandle, 0);
+    if (retParkWeb != pdPASS) {
+      webTaskHandle = nullptr;
+    }
+  };
+
+  T2CAN_SERIAL_PRINTLN("[CAN A] Initializing MCP2518FD...");
+  if (!mcpInitChecked()) {
+    const bool aQuiesced = Can_A.quiesce(true);
+    mcpSpiStarted = Can_A.isSpiStarted();
+    T2CAN_SERIAL_PRINTLN("[CAN A] MCP2518FD init failed -> In-Place Safe Park");
+    enterInPlaceSafePark(MCP2518FD_PARK_CAN_A_INIT_FAILED, aQuiesced);
+    return;
+  }
+  T2CAN_SERIAL_PRINTLN("[CAN A] MCP2518FD ready (500 kbps)");
+
+  T2CAN_SERIAL_PRINTLN("[CAN B] Initializing TWAI...");
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT(
+      (gpio_num_t)CAN_TX, (gpio_num_t)CAN_RX,
+      canUsbPassive() ? TWAI_MODE_LISTEN_ONLY : TWAI_MODE_NORMAL);
+  g.rx_queue_len = 256;
+  g.tx_queue_len = TWAI_TX_QUEUE_LEN;
+  twai_timing_config_t t = TWAI_TIMING_CONFIG_500KBITS();
+  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+
+  esp_err_t err1 = twai_driver_install(&g, &t, &f);
+  if (err1 == ESP_OK) {
+    canTwaiNeverInstalledOnBoot = false;
+    canTwaiUninstalledConfirmed = false;
+  }
+  esp_err_t err2 = (err1 == ESP_OK) ? twai_start() : err1;
+  T2CAN_SERIAL_PRINTF("[CAN B] TWAI: %s / %s\n", esp_err_to_name(err1), esp_err_to_name(err2));
+
+  if (err1 != ESP_OK || err2 != ESP_OK) {
+    const bool aQuiesced = Can_A.quiesce(true);
+    mcpSpiStarted = Can_A.isSpiStarted();
+    bool bQuiesced = (err1 != ESP_OK);
+    if (err1 == ESP_OK) {
+      twai_status_info_t bst = {};
+      bool stopOk = true;
+      if (twai_get_status_info(&bst) == ESP_OK && bst.state == TWAI_STATE_RUNNING) {
+        stopOk = (twai_stop() == ESP_OK);
+      }
+      const bool uninstOk = stopOk && (twai_driver_uninstall() == ESP_OK);
+      if (uninstOk) {
+        canTwaiUninstalledConfirmed = true;
+      }
+      bQuiesced = uninstOk;
+    }
+    pinMode(CAN_TX, INPUT);
+    pinMode(CAN_RX, INPUT);
+    T2CAN_SERIAL_PRINTLN("[CAN B] TWAI init failed -> In-Place Safe Park");
+    enterInPlaceSafePark(MCP2518FD_PARK_CAN_B_INIT_FAILED, aQuiesced && bQuiesced);
+    return;
+  }
+
+  uint32_t alerts_to_enable = TWAI_ALERT_TX_FAILED | TWAI_ALERT_ERR_PASS |
+                              TWAI_ALERT_BUS_ERROR | TWAI_ALERT_BUS_OFF |
+                              TWAI_ALERT_RX_DATA | TWAI_ALERT_RX_QUEUE_FULL;
+  if (twai_reconfigure_alerts(alerts_to_enable, NULL) == ESP_OK) {
+    T2CAN_SERIAL_PRINTLN("[CAN B] TWAI alerts configured");
+  }
+
+  canTwaiResetErrorAlertWindow();
+  canInitTime = millis();
+  twaiReady = true;
+  bootCaptureMarkOnce(&bootCapCanInitDoneMs);
+
+  BaseType_t retMcp = xTaskCreatePinnedToCore(canTaskMcp, "canA", 8192, nullptr, 5, &canTaskMcpHandle, 1);
+  BaseType_t retTwai = (retMcp == pdPASS)
+      ? xTaskCreatePinnedToCore(canTaskTwai, "canB", 8192, nullptr, 4, &canTaskTwaiHandle, 1)
+      : pdFAIL;
+  BaseType_t retSup = (retMcp == pdPASS && retTwai == pdPASS)
+      ? xTaskCreatePinnedToCore(canSupervisorTask, "canSup", 6144, nullptr, 3, &canSupervisorHandle, 0)
+      : pdFAIL;
+  if (retMcp != pdPASS || retTwai != pdPASS || retSup != pdPASS) {
+    if (retMcp != pdPASS) canTaskMcpHandle = nullptr;
+    if (retTwai != pdPASS) canTaskTwaiHandle = nullptr;
+    if (retSup != pdPASS) canSupervisorHandle = nullptr;
+    const bool tasksStopped = recoveryStopCanTasksChecked();
+    const bool aQuiesced = tasksStopped && Can_A.quiesce(true);
+    mcpSpiStarted = Can_A.isSpiStarted();
+    twai_status_info_t bst = {};
+    bool bStopOk = true;
+    if (twai_get_status_info(&bst) == ESP_OK && bst.state == TWAI_STATE_RUNNING) {
+      bStopOk = (twai_stop() == ESP_OK);
+    }
+    const bool bUninstOk = bStopOk && (twai_driver_uninstall() == ESP_OK);
+    if (bUninstOk) {
+      canTwaiUninstalledConfirmed = true;
+    }
+    pinMode(CAN_TX, INPUT);
+    pinMode(CAN_RX, INPUT);
+    enterInPlaceSafePark(MCP2518FD_PARK_TASK_CREATE_FAILED,
+                         tasksStopped && aQuiesced && bUninstOk);
+    return;
+  }
+  bootCaptureMarkOnce(&bootCapCanTasksStartedMs);
+#else
   // ══ Init CAN A (MCP2515) ══
   T2CAN_SERIAL_PRINTLN("[CAN A] Initializing MCP2515...");
   pinMode(MCP2515_RST, OUTPUT);
@@ -318,6 +450,7 @@ void setup() {
     T2CAN_SERIAL_PRINTF("CAN supervisor task creation failed: %d\n", retSup);
     restartT2CanSafely();
   }
+#endif
 
   T2CAN_SERIAL_PRINTF("[BOOT] CAN RX tasks started at %lu ms\n", (unsigned long)(millis() - bootTime));
 

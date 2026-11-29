@@ -39,7 +39,15 @@ struct Server {
  void send(int s,const char*,const char* b){status=s;body=b;}
 } server;
 int saves=0,reboots=0; bool saveOk=true;
+#if T2CAN_CAN_A_FD
+bool mcpSpiStarted=false, canTwaiNeverInstalledOnBoot=false, canTwaiUninstalledConfirmed=false, fdQuiesceOk=true;
+struct MockFdCanA {
+ bool quiesce(bool){return fdQuiesceOk;}
+ bool isSpiStarted() const {return false;}
+} Can_A;
+#endif
 bool vehicleProfileValid(uint8_t p){return p==1;}
+bool vehicleProfileUsesYlTopology(uint8_t p){return p==VEHICLE_MODEL_YL;}
 uint8_t vehicleProfileDefaultTopology(uint8_t){return 1;}
 bool vehicleProfileTopologyValid(uint8_t p,uint8_t t){return p==1&&t==1;}
 uint8_t vehicleProfileDefaultTurn(uint8_t){return 1;}
@@ -52,6 +60,9 @@ void delay(int n){now+=n;}
 struct Esp {void restart(){assert(canMaintenanceStopped&&canTxAdministrativeHold);++reboots;}} ESP;
 void resetSetup(){
  reset();vehicleProfileSetupMode=true;vehicleProfileNvsError=false;
+#if T2CAN_CAN_A_FD
+ mcpSpiStarted=false;canTwaiNeverInstalledOnBoot=false;canTwaiUninstalledConfirmed=false;fdQuiesceOk=true;
+#endif
  canSupervisorHandle=canTaskMcpHandle=canTaskTwaiHandle=0;mcpReady=twaiReady=false;
  supervisorProgress=tasksProgress=false;statusResult=ESP_ERR_INVALID_ARG;
  saves=reboots=0;saveOk=true;server.status=0;server.body.clear();server.args={{"profile","1"}};
@@ -64,7 +75,7 @@ code += extract('can_runtime.h', 'restartT2CanSafely')
 code += extract('web_api.h', 'httpProfileSelect')
 code += r'''
 int main(){
- (void)TWAI_STATE_BUS_OFF;
+ (void)TWAI_STATE_BUS_OFF;(void)OUTPUT;(void)LOW;
  // The real SDK v2 wrapper returns INVALID_ARG when its driver handle is null.
  resetSetup();httpProfileSelect();
  assert(server.status==200&&saves==1&&reboots==1);

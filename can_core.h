@@ -143,7 +143,12 @@ static constexpr uint32_t MCP_SPI_HZ = 10000000;
 
 static constexpr uint8_t MCP_RX_BUDGET = 32;
 
+#include "mcp2518fd_can_a.h"
+#if T2CAN_CAN_A_FD
+static Mcp2518fdCanA Can_A(MCP2518FD_PIN_CS, MCP2518FD_SPI_CLOCK_HZ, &SPI);
+#else
 static MCP2515 Can_A(MCP2515_CS, MCP_SPI_HZ, &SPI);
+#endif
 static volatile uint8_t  mcpState = 0;      // 0=OK, 1=WARN, 2=BUS-OFF
 static volatile uint32_t mcpTxOk = 0;
 static volatile uint32_t mcpTxFail = 0;
@@ -350,6 +355,19 @@ static bool canMaintenancePreparing = false;
 static bool canMaintenanceStopped = false;
 // Owned by canMaintenancePreparing; sticky until reboot, including failed retries.
 static bool canMaintenanceObservedCanRuntime = false;
+#if T2CAN_CAN_A_FD
+// 记录本次 FD 启动进入 CAN 初始化序列后 TWAI 是否从未成功安装过（区分 partial_init_quiesced 与运行期异常，不借用 setupOnly）
+static bool canTwaiNeverInstalledOnBoot = false;
+// 记录 TWAI 是否在已确认停机后由本固件显式成功卸载（区分合法已卸载与未知异常 INVALID_ARG）
+static bool canTwaiUninstalledConfirmed = false;
+// 记录最近一次硬恢复停任务是否确认双任务均进入 Quiesced 态
+static bool recoveryTasksLastQuiesced = true;
+// 记录模式切换或手动恢复失败是否锁存了行政停发请求（区分内部故障兜底与外部显式行政停发，支持跨接口恢复解锁）
+static bool canFdModeHoldLatched = false;
+// 串行化 FD 模式切换请求直至 canUsbModeService() 完整退出，配合超时取消标志消除跨任务重入与迟到切换竞态
+static bool canUsbModeInFlight = false;
+static bool canUsbModeCancelled = false;
+#endif
 static bool canMaintenanceActive() {
   return __atomic_load_n(&canMaintenanceRequested, __ATOMIC_ACQUIRE);
 }
@@ -362,6 +380,26 @@ static bool canMaintenanceActive() {
 // cross an active hold. Disabling resumes the existing epoch/freshness state;
 // callers that require invalidation explicitly invoke the recovery barrier.
 static void setCanTxAdministrativeHold(bool hold) {
+#if T2CAN_CAN_A_FD
+  if (hold) {
+    // 先发布停发标志阻断新发送，再以 500ms 有界超时排空在途发送锁，防止互斥锁异常卡死拖死 webTask / Supervisor
+    canTxAdministrativeHold = true;
+  }
+  if (!canTxBarrierMutex) {
+    canTxAdministrativeRequested = hold;
+    canTxAdministrativeHold = hold || canMaintenanceActive() || canUsbTxHeld();
+    return;
+  }
+  if (xSemaphoreTake(canTxBarrierMutex,
+                     hold ? pdMS_TO_TICKS(500) : portMAX_DELAY) == pdTRUE) {
+    canTxAdministrativeRequested = hold;
+    canTxAdministrativeHold = hold || canMaintenanceActive() || canUsbTxHeld();
+    xSemaphoreGive(canTxBarrierMutex);
+  } else if (hold) {
+    canTxAdministrativeRequested = true;
+    canTxAdministrativeHold = true;
+  }
+#else
   if (!canTxBarrierMutex) {
     canTxAdministrativeRequested = hold;
     canTxAdministrativeHold = hold || canMaintenanceActive() || canUsbTxHeld();
@@ -372,6 +410,7 @@ static void setCanTxAdministrativeHold(bool hold) {
     canTxAdministrativeHold = hold || canMaintenanceActive() || canUsbTxHeld();
     xSemaphoreGive(canTxBarrierMutex);
   }
+#endif
 }
 
 static esp_err_t canTxTwaiTransmitWithMaskTagged(

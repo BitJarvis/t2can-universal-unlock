@@ -1,4 +1,7 @@
 #pragma once
+#ifndef T2CAN_CAN_A_FD
+#define T2CAN_CAN_A_FD 0
+#endif
 
 static size_t canUsbFormatControllers(char *line, size_t capacity, uint32_t session) {
   twai_status_info_t status = {};
@@ -79,7 +82,17 @@ static void canUsbTask(void *) {
           length = (size_t)snprintf(line, sizeof(line), "@ERROR,session_busy\n");
         } else {
           const bool passive = strcmp(command, "LOGGER START PASSIVE") == 0;
-          if (!canUsbRequestMode(passive)) {
+#if T2CAN_CAN_A_FD
+          // FD 板处于只听态时严禁通过 USB 串口静默切入 ACTIVE 驱动车辆总线；
+          // 必须先由用户通过 /api/fd_bus_mode?mode=normal_can20&confirm=1 显式授权退出只听态
+          const bool fdRejectActiveInListenOnly = !passive && canUsbPassive();
+#else
+          const bool fdRejectActiveInListenOnly = false;
+#endif
+          if (fdRejectActiveInListenOnly) {
+            length = (size_t)snprintf(line, sizeof(line),
+                                      "@ERROR,active_mode_disabled_in_listen_only\n");
+          } else if (!canUsbRequestMode(passive)) {
             length = (size_t)snprintf(line, sizeof(line), "@ERROR,mode_transition_failed\n");
           } else {
             // Baseline precedes capture admission, so early controller loss is
