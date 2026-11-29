@@ -1,4 +1,7 @@
 #pragma once
+#ifndef T2CAN_CAN_A_FD
+#define T2CAN_CAN_A_FD 0
+#endif
 #include "can_usb_logger_pure.h"
 #include <esp_timer.h>
 
@@ -6,7 +9,12 @@
 static CanUsbQueue<512> canUsbQueue;
 static portMUX_TYPE canUsbMux = portMUX_INITIALIZER_UNLOCKED;
 static bool canUsbCapturing = false;
+#if T2CAN_CAN_A_FD
+// T-2CAN FD 上电初始态锁定为硬件只听模式，直至读取到 NVS 中用户显式授权的 passive=false
+static bool canUsbPassiveMode = true;
+#else
 static bool canUsbPassiveMode = false;
+#endif
 static bool canUsbTransitionHeld = false;
 static bool canUsbModePending = false;
 static bool canUsbModeResult = false;
@@ -21,6 +29,8 @@ static bool canUsbPassive() {
 static bool canUsbTxHeld() {
   return canUsbPassive() || __atomic_load_n(&canUsbTransitionHeld, __ATOMIC_ACQUIRE);
 }
+#ifndef T2CAN_CAN_USB_SAVE_MODE_DEFINED
+#define T2CAN_CAN_USB_SAVE_MODE_DEFINED 1
 static bool canUsbSaveMode(bool passive) {
   Preferences prefs;
   if (!prefs.begin("usblog", false)) return false;
@@ -29,12 +39,18 @@ static bool canUsbSaveMode(bool passive) {
   prefs.end();
   return ok;
 }
+#endif
 static void canUsbLoadMode() {
   Preferences prefs;
   // Failed configuration access chooses hardware listen-only until repaired.
   bool passive = true;
   if (prefs.begin("usblog", false)) {
+#if T2CAN_CAN_A_FD
+    // 闭环审查问题 #3：NVS 命名空间或 passive 键缺失时，FD 板默认保持双路硬件 Listen-Only (true)
+    passive = prefs.isKey("passive") ? prefs.getBool("passive", true) : true;
+#else
     passive = prefs.isKey("passive") ? prefs.getBool("passive", true) : false;
+#endif
     prefs.end();
   }
   __atomic_store_n(&canUsbPassiveMode, passive, __ATOMIC_RELEASE);

@@ -335,6 +335,21 @@ static void canATraceFreezeBusOff(uint32_t now, uint8_t eflg, uint8_t txFailCons
 // All setup/recovery paths use the same checked sequence and MCP_CLOCK.
 static bool mcpInitChecked() {
   mcpReady = false;
+#if T2CAN_CAN_A_FD
+  const MCP2515::ERROR modeErr =
+      canUsbPassive() ? Can_A.setListenOnlyMode() : Can_A.setNormalMode();
+  const bool ok = (modeErr == MCP2515::ERROR_OK);
+  mcpSpiStarted = Can_A.isSpiStarted();
+  mcpReady = ok;
+  if (ok) {
+    mcpTxFailConsecutive = 0;
+    mcpState = 0;
+  } else {
+    mcpState = 2;
+    T2CAN_SERIAL_PRINTF("[CAN A] MCP2518FD init failed: mode=%d\n", (int)modeErr);
+  }
+  return ok;
+#else
   const MCP2515::ERROR resetErr = Can_A.reset();
   delay(2); // conservative margin beyond MCP2515 128-cycle oscillator startup
   const MCP2515::ERROR rateErr = (resetErr == MCP2515::ERROR_OK)
@@ -356,6 +371,7 @@ static bool mcpInitChecked() {
                   (int)resetErr, (int)rateErr, (int)modeErr);
   }
   return ok;
+#endif
 }
 
 static bool mcpReinit() {
@@ -940,6 +956,19 @@ static void requestCanSubsystemRestart(uint8_t reason, uint8_t diagReason) {
 
 static bool recoveryMcpColdInit() {
   mcpReady = false;
+#if T2CAN_CAN_A_FD
+  // H784-A 严禁触碰 GPIO9(MCP2515_RST)；SPI 重启与受检初始化统一在 Can_A 内部互斥锁下完成
+  const bool ok = Can_A.coldReinitChecked(canUsbPassive());
+  mcpSpiStarted = Can_A.isSpiStarted();
+  mcpReady = ok;
+  if (ok) {
+    mcpTxFailConsecutive = 0;
+    mcpState = 0;
+  } else {
+    mcpState = 2;
+  }
+  return ok;
+#else
   if (mcpSpiStarted) {
     SPI.end();
     mcpSpiStarted = false;
@@ -961,6 +990,7 @@ static bool recoveryMcpColdInit() {
   delay(20);
 
   return mcpInitChecked();
+#endif
 }
 
 static bool recoveryTwaiInstallFresh() {
@@ -978,11 +1008,21 @@ static bool recoveryTwaiInstallFresh() {
     T2CAN_SERIAL_PRINTF("[CAN B] fresh install failed: %s\n", esp_err_to_name(ie));
     return false;
   }
+#if T2CAN_CAN_A_FD
+  canTwaiNeverInstalledOnBoot = false;
+  canTwaiUninstalledConfirmed = false;
+#endif
   esp_err_t se = twai_start();
   if (se != ESP_OK) {
     twaiReady = false;
     T2CAN_SERIAL_PRINTF("[CAN B] fresh start failed: %s\n", esp_err_to_name(se));
+#if T2CAN_CAN_A_FD
+    if (twai_driver_uninstall() == ESP_OK) {
+      canTwaiUninstalledConfirmed = true;
+    }
+#else
     twai_driver_uninstall();
+#endif
     return false;
   }
   uint32_t alerts = TWAI_ALERT_TX_FAILED | TWAI_ALERT_ERR_PASS |
@@ -1031,10 +1071,25 @@ static bool recoveryTwaiFullReinit() {
   }
 
   esp_err_t ue = twai_driver_uninstall();
+#if T2CAN_CAN_A_FD
+  // ESP-IDF 5.5.5 在驱动已卸载或从未安装 (g_twai_objs[0]==NULL) 时返回 ESP_ERR_INVALID_ARG(0x102)；
+  // 若此前已由单宿主回退显式卸载或启动期从未安装，则允许直接进入全新重装以完成只听态自愈
+  const bool fdAlreadyUninstalled =
+      (canTwaiNeverInstalledOnBoot || canTwaiUninstalledConfirmed) &&
+      gs == ESP_ERR_INVALID_ARG && ue == ESP_ERR_INVALID_ARG;
+  if (ue != ESP_OK && ue != ESP_ERR_INVALID_STATE && !fdAlreadyUninstalled) {
+    T2CAN_SERIAL_PRINTF("[CAN B] uninstall failed: %s\n", esp_err_to_name(ue));
+    return false;
+  }
+  if (ue == ESP_OK) {
+    canTwaiUninstalledConfirmed = true;
+  }
+#else
   if (ue != ESP_OK && ue != ESP_ERR_INVALID_STATE) {
     T2CAN_SERIAL_PRINTF("[CAN B] uninstall failed: %s\n", esp_err_to_name(ue));
     return false;
   }
+#endif
 
   pinMode(CAN_TX, INPUT);
   pinMode(CAN_RX, INPUT);
@@ -1088,10 +1143,25 @@ static bool prepareCanForMaintenance() {
       (vehicleProfileSetupMode || vehicleProfileNvsError) &&
       !canSupervisorHandle && !canTaskMcpHandle && !canTaskTwaiHandle &&
       !mcpReady && !twaiReady;
+#if T2CAN_CAN_A_FD
+  // 捕获清理前的真实状态：仅在纯 Setup (setupOnly) 或已确认从未安装/已卸载 TWAI 且当前无活动 TWAI 时，
+  // 才接受 ESP-IDF 5.5.5 空驱动句柄返回的 ESP_ERR_INVALID_ARG（严禁清历史标志借用 setupOnly）
+  const bool fdTwaiAbsentConfirmed =
+      (canTwaiNeverInstalledOnBoot || canTwaiUninstalledConfirmed) &&
+      !twaiReady && !canTaskTwaiHandle;
+#endif
   // All CAN owners are parked; reset holds CAN A inactive and discards TX buffers.
   mcpReady = false;
+#if T2CAN_CAN_A_FD
+  if (!Can_A.quiesce(true)) {
+    mcpSpiStarted = Can_A.isSpiStarted();
+    return finish(false);
+  }
+  mcpSpiStarted = Can_A.isSpiStarted();
+#else
   pinMode(MCP2515_RST, OUTPUT);
   digitalWrite(MCP2515_RST, LOW);
+#endif
   twaiReady = false;
   twai_status_info_t st = {};
   const esp_err_t status = twai_get_status_info(&st);
@@ -1100,8 +1170,16 @@ static bool prepareCanForMaintenance() {
     if (st.state == TWAI_STATE_RECOVERING) return finish(false);
     // Uninstall is legal in STOPPED or BUS_OFF; no bus recovery/start is needed.
     if (twai_driver_uninstall() != ESP_OK) return finish(false);
+#if T2CAN_CAN_A_FD
+    canTwaiUninstalledConfirmed = true;
+#endif
   } else if (status != ESP_ERR_INVALID_STATE &&
-             !(setupOnly && status == ESP_ERR_INVALID_ARG)) {
+#if T2CAN_CAN_A_FD
+             !((setupOnly || fdTwaiAbsentConfirmed) && status == ESP_ERR_INVALID_ARG)
+#else
+             !(setupOnly && status == ESP_ERR_INVALID_ARG)
+#endif
+  ) {
     return finish(false);
   }
   // Driver uninstall discards both queues and disables the peripheral.
@@ -1118,16 +1196,43 @@ static void restartT2CanSafely() {
   ESP.restart();
 }
 
-static void recoveryStopCanTasks() {
+static bool recoveryStopCanTasksChecked() {
+#if T2CAN_CAN_A_FD
+  if (!canTasksStopping) {
+    canTasksStopping = true;
+    canTaskMcpQuiesced = false;
+    canTaskTwaiQuiesced = false;
+  }
+#else
   canTasksStopping = true;
   canTaskMcpQuiesced = false;
   canTaskTwaiQuiesced = false;
+#endif
 
   uint32_t start = (uint32_t)millis();
-  while ((!canTaskMcpQuiesced || !canTaskTwaiQuiesced) &&
-         (uint32_t)((uint32_t)millis() - start) < 300) {
+#if T2CAN_CAN_A_FD
+  const uint32_t waitBudgetMs = 1000u;
+#else
+  const uint32_t waitBudgetMs = 300u;
+#endif
+  while (((canTaskMcpHandle && !canTaskMcpQuiesced) ||
+          (canTaskTwaiHandle && !canTaskTwaiQuiesced)) &&
+         (uint32_t)((uint32_t)millis() - start) < waitBudgetMs) {
     vTaskDelay(pdMS_TO_TICKS(5));
   }
+
+#if T2CAN_CAN_A_FD
+  const bool allQuiesced =
+      (!canTaskMcpHandle || canTaskMcpQuiesced) &&
+      (!canTaskTwaiHandle || canTaskTwaiQuiesced);
+  recoveryTasksLastQuiesced = allQuiesced;
+  if (!allQuiesced) {
+    // 闭环审查问题 #11：超时未进入 Quiesced 时严禁 vTaskDelete 强杀可能正持锁的任务
+    setCanTxAdministrativeHold(true);
+    Can_A.recordInPlaceSafePark(MCP2518FD_PARK_RECOVERY_UNQUIESCED, false);
+    return false;
+  }
+#endif
 
   TaskHandle_t a = canTaskMcpHandle;
   TaskHandle_t b = canTaskTwaiHandle;
@@ -1144,6 +1249,11 @@ static void recoveryStopCanTasks() {
   canTaskDiagnosticsResetPure(canTaskMcpDiagnostics);
   canTaskDiagnosticsResetPure(canTaskTwaiDiagnostics);
   vTaskDelay(pdMS_TO_TICKS(RECOVERY_TASK_STOP_SETTLE_MS));
+  return true;
+}
+
+static void recoveryStopCanTasks() {
+  (void)recoveryStopCanTasksChecked();
 }
 
 static bool recoveryStartCanTasks() {
@@ -1154,7 +1264,27 @@ static bool recoveryStartCanTasks() {
   }
   BaseType_t b = xTaskCreatePinnedToCore(canTaskTwai, "canB", 8192, nullptr, 4, &canTaskTwaiHandle, 1);
   if (b != pdPASS) {
+#if T2CAN_CAN_A_FD
+    canTasksStopping = true;
+    canTaskMcpQuiesced = false;
+    const uint32_t start = (uint32_t)millis();
+    while (canTaskMcpHandle && !canTaskMcpQuiesced &&
+           (uint32_t)((uint32_t)millis() - start) < 1000u) {
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    if (!canTaskMcpQuiesced) {
+      recoveryTasksLastQuiesced = false;
+      setCanTxAdministrativeHold(true);
+      Can_A.recordInPlaceSafePark(MCP2518FD_PARK_RECOVERY_UNQUIESCED, false);
+      canTaskTwaiHandle = nullptr;
+      return false;
+    }
     vTaskDelete(canTaskMcpHandle);
+    canTasksStopping = false;
+    canTaskMcpQuiesced = false;
+#else
+    vTaskDelete(canTaskMcpHandle);
+#endif
     canTaskMcpHandle = nullptr;
     canTaskTwaiHandle = nullptr;
     return false;
@@ -1179,7 +1309,17 @@ static bool recoveryHardReinitialize(uint8_t reason, uint8_t diagReason) {
   apDisplayBeginHardInitPure(apDisplayHold, (uint32_t)millis());
   portEXIT_CRITICAL(&stateMux);
 
+#if T2CAN_CAN_A_FD
+  if (!recoveryStopCanTasksChecked()) {
+    canSubsystemBusy = false;
+    bootCaptureHardFinish(bootCapHardIdx, false);
+    canHardReinitFailCount++;
+    T2CAN_SERIAL_PRINTLN("[CAN SUP] hard CAN reinitialize aborted: tasks did not quiesce");
+    return false;
+  }
+#else
   recoveryStopCanTasks();
+#endif
   invalidateCanTxStateForFullRecovery();
   bool aOk = recoveryMcpColdInit();
   bool bOk = recoveryTwaiFullReinit();
@@ -1214,6 +1354,132 @@ static void canRecoverySupervisorTick(uint32_t now) {
 static void canUsbModeService() {
   if (!__atomic_exchange_n(&canUsbModePending, false, __ATOMIC_ACQ_REL)) return;
   bool ok = false;
+#if T2CAN_CAN_A_FD
+  const bool cancelledAtEntry = __atomic_load_n(&canUsbModeCancelled, __ATOMIC_ACQUIRE);
+  if (!canMaintenanceActive() && !canSubsystemBusy) {
+    canSubsystemBusy = true;
+    const bool requestedPassive = canUsbPassive();
+    if (!cancelledAtEntry) {
+      if (!canTasksStopping) {
+        canTasksStopping = true;
+        canTaskMcpQuiesced = false;
+        canTaskTwaiQuiesced = false;
+      }
+      const uint32_t started = (uint32_t)millis();
+      while (((canTaskMcpHandle && !canTaskMcpQuiesced) ||
+              (canTaskTwaiHandle && !canTaskTwaiQuiesced)) &&
+             (uint32_t)((uint32_t)millis() - started) < 1000U) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+      }
+      const bool tasksQuiesced =
+          (!canTaskMcpHandle || canTaskMcpQuiesced) &&
+          (!canTaskTwaiHandle || canTaskTwaiQuiesced);
+      // 严禁在任务未确认进入 Quiesced 态时调 vTaskDelete 或并发触碰 SPI/TWAI
+      if (tasksQuiesced && !__atomic_load_n(&canUsbModeCancelled, __ATOMIC_ACQUIRE)) {
+        if (canTaskMcpHandle) vTaskDelete(canTaskMcpHandle);
+        if (canTaskTwaiHandle) vTaskDelete(canTaskTwaiHandle);
+        canTaskMcpHandle = canTaskTwaiHandle = nullptr;
+        invalidateCanTxStateForFullRecovery();
+        const bool aOk = recoveryMcpColdInit();
+        const bool bOk = recoveryTwaiFullReinit();
+        canTasksStopping = false;
+        canTaskMcpQuiesced = canTaskTwaiQuiesced = false;
+        lastCanAFrameMs = lastCanBFrameMs = 0;
+        canInitTime = (uint32_t)millis();
+        ok = aOk && bOk && recoveryStartCanTasks();
+        // 若等待侧因超时已取消或回滚被动标志，或目标模式持久化失败，则整体判定失败并执行硬件停机回退
+        if (ok && (__atomic_load_n(&canUsbModeCancelled, __ATOMIC_ACQUIRE) ||
+                   canUsbPassive() != requestedPassive)) {
+          ok = false;
+        }
+        if (ok) {
+          ok = canUsbSaveMode(requestedPassive);
+        }
+      }
+    }
+    bool barrierTimedOut = false;
+    if (ok) {
+      if (canTxBarrierMutex &&
+          xSemaphoreTake(canTxBarrierMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+        if (__atomic_load_n(&canUsbModeCancelled, __ATOMIC_ACQUIRE) ||
+            canUsbPassive() != requestedPassive) {
+          ok = false;
+        } else {
+          if (canFdModeHoldLatched) {
+            canFdModeHoldLatched = false;
+            canTxAdministrativeRequested = false;
+          }
+          __atomic_store_n(&canUsbTransitionHeld, false, __ATOMIC_RELEASE);
+          canTxAdministrativeHold = canTxAdministrativeRequested ||
+                                    canMaintenanceActive() || canUsbTxHeld();
+        }
+        xSemaphoreGive(canTxBarrierMutex);
+      } else {
+        ok = false;
+        barrierTimedOut = static_cast<bool>(canTxBarrierMutex);
+      }
+    }
+    if (!ok) {
+      // 唯一硬件所有者安全回退：任意环节失败立即回滚只听标志并安全停机卸载双路控制器，绝不滞留 Normal 态
+      __atomic_store_n(&canUsbPassiveMode, true, __ATOMIC_RELEASE);
+      __atomic_store_n(&canUsbTransitionHeld, true, __ATOMIC_RELEASE);
+      if (!canTxAdministrativeRequested) {
+        canFdModeHoldLatched = true;
+      }
+      if (!barrierTimedOut) {
+        setCanTxAdministrativeHold(true);
+      } else {
+        canTxAdministrativeRequested = true;
+        canTxAdministrativeHold = true;
+      }
+      if (!canMaintenanceActive()) {
+        (void)canUsbSaveMode(true);
+      }
+      const bool stopped = recoveryStopCanTasksChecked();
+      if (stopped) {
+        mcpReady = false;
+        (void)Can_A.quiesce(false);
+        mcpSpiStarted = Can_A.isSpiStarted();
+        twaiReady = false;
+        (void)twai_stop();
+        esp_err_t uninstErr = twai_driver_uninstall();
+        if (uninstErr == ESP_ERR_INVALID_STATE) {
+          // 若 TWAI 恰处于 Bus-Off 自动恢复窗口 (RECOVERING)，有界等待其退回 STOPPED 后再完成卸载
+          const uint32_t waitStart = (uint32_t)millis();
+          while ((uint32_t)((uint32_t)millis() - waitStart) < 200U) {
+            twai_status_info_t cur = {};
+            if (twai_get_status_info(&cur) != ESP_OK ||
+                cur.state != TWAI_STATE_RECOVERING) {
+              break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+          }
+          (void)twai_stop();
+          uninstErr = twai_driver_uninstall();
+        }
+        if (uninstErr == ESP_OK) {
+          canTwaiUninstalledConfirmed = true;
+        }
+        pinMode(CAN_TX, INPUT);
+        pinMode(CAN_RX, INPUT);
+      }
+    }
+    canSubsystemBusy = false;
+  } else {
+    __atomic_store_n(&canUsbPassiveMode, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&canUsbTransitionHeld, true, __ATOMIC_RELEASE);
+    if (!canTxAdministrativeRequested) {
+      canFdModeHoldLatched = true;
+    }
+    setCanTxAdministrativeHold(true);
+    if (!canMaintenanceActive()) {
+      (void)canUsbSaveMode(true);
+    }
+  }
+  __atomic_store_n(&canUsbModeResult, ok, __ATOMIC_RELEASE);
+  __atomic_store_n(&canUsbModeFinished, true, __ATOMIC_RELEASE);
+  __atomic_store_n(&canUsbModeInFlight, false, __ATOMIC_RELEASE);
+#else
   if (!canMaintenanceActive() && !canSubsystemBusy) {
     canSubsystemBusy = true;
     canTasksStopping = true;
@@ -1247,9 +1513,62 @@ static void canUsbModeService() {
   } else ok = false;
   __atomic_store_n(&canUsbModeResult, ok, __ATOMIC_RELEASE);
   __atomic_store_n(&canUsbModeFinished, true, __ATOMIC_RELEASE);
+#endif
 }
 
 static bool canUsbRequestMode(bool passive) {
+#if T2CAN_CAN_A_FD
+  if (canMaintenanceActive() || vehicleProfileSetupMode ||
+      vehicleProfileNvsError || !canSupervisorHandle || canSubsystemBusy ||
+      __atomic_load_n(&canUsbModePending, __ATOMIC_ACQUIRE) ||
+      __atomic_load_n(&canUsbModeInFlight, __ATOMIC_ACQUIRE)) {
+    return false;
+  }
+  // 切入 Normal CAN 2.0 要求当前双路硬件与任务完好运行且无未解除的过渡挂起；切回 Listen-Only 允许自愈重建
+  if (!passive &&
+      (!mcpReady || !twaiReady || !canTaskMcpHandle || !canTaskTwaiHandle ||
+       __atomic_load_n(&canUsbTransitionHeld, __ATOMIC_ACQUIRE))) {
+    return false;
+  }
+  if (passive == canUsbPassive() && mcpReady && twaiReady &&
+      canTaskMcpHandle && canTaskTwaiHandle &&
+      !__atomic_load_n(&canUsbTransitionHeld, __ATOMIC_ACQUIRE)) {
+    return true;
+  }
+  bool expectedInFlight = false;
+  if (!__atomic_compare_exchange_n(&canUsbModeInFlight, &expectedInFlight, true,
+                                   false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    return false;
+  }
+  if (canMaintenanceActive() || canSubsystemBusy || !canTxBarrierMutex ||
+      xSemaphoreTake(canTxBarrierMutex, pdMS_TO_TICKS(500)) != pdTRUE) {
+    __atomic_store_n(&canUsbModeInFlight, false, __ATOMIC_RELEASE);
+    return false;
+  }
+  __atomic_store_n(&canUsbModeCancelled, false, __ATOMIC_RELEASE);
+  __atomic_store_n(&canUsbModeFinished, false, __ATOMIC_RELEASE);
+  __atomic_store_n(&canUsbModeResult, false, __ATOMIC_RELEASE);
+  __atomic_store_n(&canUsbTransitionHeld, true, __ATOMIC_RELEASE);
+  canTxAdministrativeHold = true;
+  xSemaphoreGive(canTxBarrierMutex);
+  __atomic_store_n(&canUsbPassiveMode, passive, __ATOMIC_RELEASE);
+  __atomic_store_n(&canUsbModePending, true, __ATOMIC_RELEASE);
+  const uint32_t start = (uint32_t)millis();
+  while (!__atomic_load_n(&canUsbModeFinished, __ATOMIC_ACQUIRE) &&
+         (uint32_t)((uint32_t)millis() - start) < 5000U) {
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+  if (!__atomic_load_n(&canUsbModeFinished, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&canUsbModeCancelled, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&canUsbPassiveMode, true, __ATOMIC_RELEASE);
+    if (!canTxAdministrativeRequested) {
+      canFdModeHoldLatched = true;
+    }
+    setCanTxAdministrativeHold(true);
+    return false;
+  }
+  return __atomic_load_n(&canUsbModeResult, __ATOMIC_ACQUIRE);
+#else
   if (canMaintenanceActive() || !mcpReady || !twaiReady || !canSupervisorHandle ||
       !canTaskMcpHandle || !canTaskTwaiHandle ||
       __atomic_load_n(&canUsbModePending, __ATOMIC_ACQUIRE)) return false;
@@ -1271,6 +1590,7 @@ static bool canUsbRequestMode(bool passive) {
     vTaskDelay(pdMS_TO_TICKS(10));
   return __atomic_load_n(&canUsbModeFinished, __ATOMIC_ACQUIRE) &&
          __atomic_load_n(&canUsbModeResult, __ATOMIC_ACQUIRE);
+#endif
 }
 
 static void canSupervisorTask(void* arg) {
@@ -1284,6 +1604,76 @@ static void canSupervisorTask(void* arg) {
     }
     canUsbModeService();
     if (__atomic_load_n(&canUsbTransitionHeld, __ATOMIC_ACQUIRE)) {
+#if T2CAN_CAN_A_FD
+      // 若无在途模式切换请求且处于失败挂起态，放行用户手动请求的 /api/system/reinit-can 恢复双路只听
+      uint8_t heldManualCmd = CAN_SUP_NONE;
+      uint8_t heldDiagReason = CAN_REC_NONE;
+      if (!__atomic_load_n(&canUsbModePending, __ATOMIC_ACQUIRE) &&
+          !__atomic_load_n(&canUsbModeInFlight, __ATOMIC_ACQUIRE) &&
+          !canSubsystemBusy) {
+        portENTER_CRITICAL(&canRecoveryMux);
+        if (canSupervisorCommand == CAN_SUP_HARD_MANUAL) {
+          heldManualCmd = canSupervisorCommand;
+          heldDiagReason = canPendingHardDiagReason;
+          canSupervisorCommand = CAN_SUP_NONE;
+          canPendingHardDiagReason = CAN_REC_NONE;
+        }
+        portEXIT_CRITICAL(&canRecoveryMux);
+      }
+      if (heldManualCmd == CAN_SUP_HARD_MANUAL) {
+        __atomic_store_n(&canUsbPassiveMode, true, __ATOMIC_RELEASE);
+        const bool reinitOk = recoveryHardReinitialize(heldManualCmd, heldDiagReason);
+        const bool savedOk = reinitOk && canUsbSaveMode(true);
+        bool clearedHold = false;
+        if (savedOk && canTxBarrierMutex &&
+            xSemaphoreTake(canTxBarrierMutex, pdMS_TO_TICKS(500)) == pdTRUE) {
+          if (canFdModeHoldLatched) {
+            canFdModeHoldLatched = false;
+            canTxAdministrativeRequested = false;
+          }
+          __atomic_store_n(&canUsbTransitionHeld, false, __ATOMIC_RELEASE);
+          canTxAdministrativeHold = canTxAdministrativeRequested ||
+                                    canMaintenanceActive() || canUsbTxHeld();
+          xSemaphoreGive(canTxBarrierMutex);
+          clearedHold = true;
+        }
+        if (!clearedHold) {
+          if (!canTxAdministrativeRequested) {
+            canFdModeHoldLatched = true;
+          }
+          setCanTxAdministrativeHold(true);
+          if (!canMaintenanceActive()) {
+            (void)canUsbSaveMode(true);
+          }
+          if (recoveryStopCanTasksChecked()) {
+            mcpReady = false;
+            (void)Can_A.quiesce(false);
+            mcpSpiStarted = Can_A.isSpiStarted();
+            twaiReady = false;
+            (void)twai_stop();
+            esp_err_t uninstErr = twai_driver_uninstall();
+            if (uninstErr == ESP_ERR_INVALID_STATE) {
+              const uint32_t waitStart = (uint32_t)millis();
+              while ((uint32_t)((uint32_t)millis() - waitStart) < 200U) {
+                twai_status_info_t cur = {};
+                if (twai_get_status_info(&cur) != ESP_OK ||
+                    cur.state != TWAI_STATE_RECOVERING) {
+                  break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(10));
+              }
+              (void)twai_stop();
+              uninstErr = twai_driver_uninstall();
+            }
+            if (uninstErr == ESP_OK) {
+              canTwaiUninstalledConfirmed = true;
+            }
+            pinMode(CAN_TX, INPUT);
+            pinMode(CAN_RX, INPUT);
+          }
+        }
+      }
+#endif
       vTaskDelay(pdMS_TO_TICKS(20));
       continue;
     }
@@ -1428,6 +1818,14 @@ static void canSupervisorTask(void* arg) {
 
     if (cmd != CAN_SUP_NONE && !canSubsystemBusy) {
       if (!recoveryHardReinitialize(cmd, diagReason)) {
+#if T2CAN_CAN_A_FD
+        if (!recoveryTasksLastQuiesced) {
+          // 任务未确认静默时严禁进入 restartT2CanSafely() 忙等死循环，保持行政停发锁存
+          setCanTxAdministrativeHold(true);
+          vTaskDelay(pdMS_TO_TICKS(1000));
+          continue;
+        }
+#endif
         T2CAN_SERIAL_PRINTLN("[CAN SUP] subsystem recovery failed -> reboot T-2CAN");
         restartT2CanSafely();
       }

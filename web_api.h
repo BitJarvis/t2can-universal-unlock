@@ -2028,6 +2028,15 @@ static void httpS3xyLogCsv() {
 
 // ─── OTA update ─────────────────────────────────────────────
 
+#if T2CAN_CAN_A_FD
+#if __has_include("mcp2518fd_can_a_pure.h")
+#include "mcp2518fd_can_a_pure.h"
+#elif __has_include("../mcp2518fd_can_a_pure.h")
+#include "../mcp2518fd_can_a_pure.h"
+#endif
+static Mcp2518fdOtaSignatureScannerPure otaFdSignatureScanner = {};
+#endif
+
 // Diagnostics remain available after the multipart parser abandons a request.
 // A new START clears the prior attempt; querying status never changes it.
 static void otaRecordFailure(const char *stage, const char *message, uint8_t error) {
@@ -2076,6 +2085,9 @@ static void httpOtaUpload() {
         otaStage      = "begin";
         otaUpdateError = 0;
         otaErrMsg[0]  = '\0';
+#if T2CAN_CAN_A_FD
+        otaFdSignatureScanner.reset();
+#endif
         T2CAN_SERIAL_PRINTF("[OTA] Start: %s\n", up.filename.c_str());
 
         if (!prepareCanForMaintenance()) {
@@ -2090,6 +2102,9 @@ static void httpOtaUpload() {
         otaBytes += up.currentSize; // Received payload, including failed writes.
         if (!otaError) {
             otaStage = "write";
+#if T2CAN_CAN_A_FD
+            (void)otaFdSignatureScanner.feed(up.buf, up.currentSize);
+#endif
             if (Update.write(up.buf, up.currentSize) != up.currentSize) {
                 otaRecordFailure("write", Update.errorString(), Update.getError());
                 Update.abort();
@@ -2098,6 +2113,16 @@ static void httpOtaUpload() {
         }
     } else if (up.status == UPLOAD_FILE_END) {
         otaUploadEnded = true;
+#if T2CAN_CAN_A_FD
+        // 闭环审查问题 #15：在提交分区切换 Update.end(true) 前校验 16B 板型硬件签名，
+        // 严防误刷经典版 MCP2515 固件导致下次上电驱动 GPIO9(XSTBY/INT0#)！
+        if (!otaError && !otaFdSignatureScanner.matched) {
+            otaRecordFailure("board_signature",
+                             "Rejected non-FD firmware image (missing T-2CAN FD signature)",
+                             0);
+            Update.abort();
+        }
+#endif
         if (!otaError && Update.end(true)) {
             otaSuccess = true;
             otaStage   = "complete";
@@ -2127,8 +2152,14 @@ static void httpOtaUpload() {
 
 static void httpOtaFinish() {
     bool ok = otaSuccess && !otaError;
+    int httpStatus = 200;
+#if T2CAN_CAN_A_FD
+    if (otaError && strcmp(otaStage, "board_signature") == 0) {
+        httpStatus = 400;
+    }
+#endif
     server.sendHeader("Connection", "close");
-    server.send(200, "application/json", otaStatusJson());
+    server.send(httpStatus, "application/json", otaStatusJson());
     if (ok) {
         delay(700);
         restartT2CanSafely();
@@ -3344,6 +3375,11 @@ static bool resetNvsKeepBleClearApplicationNamespaces() {
 
 static bool resetNvsKeepBleFinalize() {
   if (!resetNvsKeepBleClearApplicationNamespaces()) return false;
+#if T2CAN_CAN_A_FD
+  // 闭环审查问题 #3：重置 NVS 返回车型选择向导时强制恢复双路默认硬件只听态 (passive=true)
+  if (!canUsbSaveMode(true)) return false;
+  __atomic_store_n(&canUsbPassiveMode, true, __ATOMIC_RELEASE);
+#endif
   if (!vehicleProfileWriteBootstrapMarker(false)) return false;
   return resetNvsKeepBleGuardWrite(false);
 }
@@ -3397,6 +3433,16 @@ static void httpResetFirmwareSettings() {
     server.send(500, "application/json", "{\"ok\":false,\"error\":\"settings reset failed\"}");
     return;
   }
+#if T2CAN_CAN_A_FD
+  // 闭环审查问题 #3：重置全部功能设置关闭业务注入时，同步将总线模式恢复为默认硬件只听态 (passive=true)，
+  // 杜绝因历史残留 passive=false 在全功能关闭后仍以 Normal 模式参与车辆总线发送 ACK / 错误帧
+  if (!canUsbSaveMode(true)) {
+    setCanTxAdministrativeHold(false);
+    server.send(500, "application/json", "{\"ok\":false,\"error\":\"bus listen-only reset failed\"}");
+    return;
+  }
+  __atomic_store_n(&canUsbPassiveMode, true, __ATOMIC_RELEASE);
+#endif
   const FeatureConfigV37Pure defaults = featureConfigV37DefaultsPure();
   if (!featureConfigWriteSchema3Values(defaults) ||
       !featureConfigSchema3ReadBackMatches(defaults)) {
@@ -5850,6 +5896,162 @@ static void httpResetRuntimeStats() {
   server.send(200, "application/json", "{\"ok\":true,\"action\":\"runtime-stats-reset\"}");
 }
 
+#if T2CAN_CAN_A_FD
+// 跨核只读 FD 诊断接口（闭环审查问题 #9/#10/#11/#13：仅读取内存快照，按硬件确认态诚实报告生命周期与总线模式）
+static String fdDiagSnapshotToJson() {
+  const Mcp2518fdDiagSnapshot snap = Can_A.snapshotDiagnostics();
+  const bool passiveNow = canUsbPassive();
+  const bool transitionHeldNow = __atomic_load_n(&canUsbTransitionHeld, __ATOMIC_ACQUIRE);
+  const bool pureSetupNeverInstalled =
+      !canMaintenanceObservedCanRuntime &&
+      (vehicleProfileSetupMode || vehicleProfileNvsError) &&
+      !snap.inPlaceSafePark && !mcpReady && !twaiReady;
+  const bool twaiConfirmedAbsentOrStopped =
+      (canTwaiNeverInstalledOnBoot || canTwaiUninstalledConfirmed) &&
+      !twaiReady && (!canTaskTwaiHandle || canTaskTwaiQuiesced);
+  const char *bootLifecycleState = "stop_unconfirmed";
+  const char *reportedBusMode = "safe_hold_unconfirmed";
+  if (pureSetupNeverInstalled) {
+    bootLifecycleState = "never_installed";
+    reportedBusMode = "setup_never_installed";
+  } else if (snap.inPlaceSafePark) {
+    if (snap.allBusesQuiescedOnPark) {
+      bootLifecycleState = "partial_init_quiesced";
+      reportedBusMode = "safe_park_quiesced";
+    } else {
+      bootLifecycleState = "stop_unconfirmed";
+      reportedBusMode = "safe_park_unconfirmed";
+    }
+  } else if (snap.quiesceConfirmed && !mcpReady && twaiConfirmedAbsentOrStopped) {
+    bootLifecycleState = "partial_init_quiesced";
+    reportedBusMode = "quiesced_config";
+  } else if (mcpReady && twaiReady && !transitionHeldNow && snap.initialized) {
+    if (passiveNow && snap.lastKnownOpmod == MCP2518FD_MODE_LISTEN_ONLY) {
+      bootLifecycleState = "operational";
+      reportedBusMode = "listen_only";
+    } else if (!passiveNow && snap.lastKnownOpmod == MCP2518FD_MODE_NORMAL_CAN20) {
+      bootLifecycleState = "operational";
+      reportedBusMode = "normal_can20";
+    } else {
+      bootLifecycleState = "stop_unconfirmed";
+      reportedBusMode = "mode_mismatch_fault";
+    }
+  }
+  String resp;
+  resp.reserve(1088);
+  JsonWriterArduino jw(resp);
+  jw.boolean("ok", true);
+  jw.string("board", "LILYGO T-2CAN FD (H784-A)");
+  jw.string("canAController", "MCP2518FD");
+  jw.string("bootLifecycleState", bootLifecycleState);
+  jw.boolean("passive", passiveNow);
+  jw.boolean("transitionHeld", transitionHeldNow);
+  jw.string("busMode", reportedBusMode);
+  jw.boolean("setupMode", vehicleProfileSetupMode);
+  jw.boolean("nvsError", vehicleProfileNvsError);
+  jw.boolean("inPlaceSafePark", snap.inPlaceSafePark);
+  jw.u32("bootParkReason", snap.bootParkReason);
+  jw.string("bootParkReasonName", mcp2518fdBootParkReasonName(snap.bootParkReason));
+  jw.boolean("allBusesQuiescedOnPark", snap.allBusesQuiescedOnPark);
+  jw.u32("initFailStage", snap.lastInitFailStage);
+  jw.string("initFailStageName", mcp2518fdInitFailStageName(snap.lastInitFailStage));
+  jw.boolean("mcpReady", mcpReady);
+  jw.boolean("twaiReady", twaiReady);
+  jw.boolean("txAdministrativeHold", canTxAdministrativeHold);
+  jw.boolean("maintenanceObservedCan", canMaintenanceObservedCanRuntime);
+  jw.boolean("quiesceConfirmed", snap.quiesceConfirmed);
+  jw.boolean("initialized", snap.initialized);
+  jw.boolean("calibrated", snap.calibrated);
+  jw.u32("opmod", snap.lastKnownOpmod);
+  jw.string("opmodName", mcp2518fdOpmodName(snap.lastKnownOpmod));
+  jw.u32("targetOpmod", snap.targetOpmod);
+  jw.u32("measuredSysclkHz", snap.measuredSysclkHz);
+  jw.u32("nominalSysclkHz", snap.nominalSysclkHz);
+  jw.u32("ciNbtcfg", snap.cachedCiNbtcfg);
+  jw.u32("lastCiCon", snap.lastCiCon);
+  jw.u32("lastOsc", snap.lastOsc);
+  jw.u32("lastIocon", snap.lastIocon);
+  jw.u32("lastCiTrec", snap.lastCiTrec);
+  jw.u32("lastDevId", snap.lastDevId);
+  jw.u32("spiCrcErrors", snap.spiCrcErrorCount);
+  jw.u32("eccSecCount", snap.eccSecCount);
+  jw.u32("eccDedCount", snap.eccDedCount);
+  jw.u32("lastEccErrAddr", snap.lastEccErrAddr);
+  jw.u32("fdfRejectedCount", snap.fdfRejectedCount);
+  jw.u32("dlcRejectedCount", snap.dlcRejectedCount);
+  jw.u32("fifoUaFaultCount", snap.fifoUaFaultCount);
+  jw.u32("txBlockedCount", snap.txBlockedPassiveOrModeCount);
+  jw.u32("quiesceFailCount", snap.quiesceFailCount);
+  jw.u32("lastFaultUptimeMs", snap.lastFaultUptimeMs);
+  jw.finish();
+  return resp;
+}
+
+static void httpFdDiag() {
+  server.send(200, "application/json", fdDiagSnapshotToJson());
+}
+
+// 模式切换失败时的跨核零竞态状态兜底：硬件停机由唯一所有者 canUsbModeService() 完成，webTask 绝不直接触碰 Can_A / TWAI
+static void fdEnforceSafeFallbackAfterModeFailure() {
+  if (!canTxAdministrativeRequested) {
+    canFdModeHoldLatched = true;
+  }
+  setCanTxAdministrativeHold(true);
+  __atomic_store_n(&canUsbPassiveMode, true, __ATOMIC_RELEASE);
+  __atomic_store_n(&canUsbTransitionHeld, true, __ATOMIC_RELEASE);
+}
+
+// 显式双路总线模式切换接口（闭环审查问题 #3/#8/#9：默认只听，切入 Normal 2.0 须带 confirm=1，失败必由单宿主回退静默）
+static void httpFdBusMode() {
+  if (vehicleProfileSetupMode || vehicleProfileNvsError || canMaintenanceActive()) {
+    server.send(409, "application/json",
+                "{\"ok\":false,\"error\":\"bus mode switch unavailable in setup, safe-park, or maintenance state\"}");
+    return;
+  }
+  if (!server.hasArg("mode")) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"missing mode\"}");
+    return;
+  }
+  String modeArg = server.arg("mode");
+  modeArg.trim();
+  modeArg.toLowerCase();
+  bool targetPassive = true;
+  if (modeArg == "listen_only" || modeArg == "passive") {
+    targetPassive = true;
+  } else if (modeArg == "normal" || modeArg == "normal_can20") {
+    targetPassive = false;
+  } else {
+    server.send(400, "application/json",
+                "{\"ok\":false,\"error\":\"mode must be listen_only or normal_can20\"}");
+    return;
+  }
+
+  if (!targetPassive) {
+    String confirmArg = server.hasArg("confirm") ? server.arg("confirm") : "";
+    confirmArg.trim();
+    if (confirmArg != "1" && confirmArg != "true") {
+      server.send(400, "application/json",
+                  "{\"ok\":false,\"error\":\"confirm=1 required before leaving listen_only\"}");
+      return;
+    }
+  }
+
+  if (!canUsbRequestMode(targetPassive)) {
+    fdEnforceSafeFallbackAfterModeFailure();
+    server.send(503, "application/json",
+                "{\"ok\":false,\"error\":\"controller mode transition failed; bus held safe\"}");
+    return;
+  }
+  if (canFdModeHoldLatched) {
+    canFdModeHoldLatched = false;
+    if (!Can_A.snapshotDiagnostics().inPlaceSafePark) {
+      setCanTxAdministrativeHold(false);
+    }
+  }
+  server.send(200, "application/json", fdDiagSnapshotToJson());
+}
+#endif
+
 static void webTask(void *arg) {
   T2CAN_SERIAL_PRINTLN("WiFi: Starting AP...");
   WiFi.disconnect(true);
@@ -5883,6 +6085,11 @@ static void webTask(void *arg) {
   server.on("/api/wifi/apply", HTTP_POST, httpWifiApply);
   server.on("/api/ota/status", HTTP_GET, httpOtaStatus);
   server.on("/update", HTTP_POST, httpOtaFinish, httpOtaUpload);
+#if T2CAN_CAN_A_FD
+  // 实车固件仅开放无锁只读诊断与受控监听/正常切换，严禁暴露任何主动发帧自检路由（审查问题 #8）
+  server.on("/api/fd_diag", HTTP_GET, httpFdDiag);
+  server.on("/api/fd_bus_mode", HTTP_POST, httpFdBusMode);
+#endif
 
   if (!vehicleProfileSetupMode && !vehicleProfileNvsError) {
     server.on("/api/snapshot", HTTP_GET, httpSnapshot);
