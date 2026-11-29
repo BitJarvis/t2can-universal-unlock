@@ -80,6 +80,7 @@ CXX_BIN="${CXX:-c++}"
 "${WORK_ROOT}/pure_suite"
 
 PYTHONPATH="${STAGE_CHECK}/tests" "${PYTHON_BIN}" -B "${STAGE_CHECK}/tests/test_mcp2518fd_contract.py" -v
+PYTHONPATH="${STAGE_CHECK}/tests" "${PYTHON_BIN}" -B "${STAGE_CHECK}/tests/test_tlssc_replay_host.py" -v
 PYTHONPATH="${STAGE_CHECK}/tests" "${PYTHON_BIN}" -B "${STAGE_CHECK}/tests/test_diagnostics_contracts.py"
 PYTHONPATH="${STAGE_CHECK}/tests" "${PYTHON_BIN}" -B "${STAGE_CHECK}/tests/test_web_serialization_contracts.py"
 PYTHONPATH="${STAGE_CHECK}/tests" "${PYTHON_BIN}" -B "${STAGE_CHECK}/tests/test_maintenance_stop_host.py"
