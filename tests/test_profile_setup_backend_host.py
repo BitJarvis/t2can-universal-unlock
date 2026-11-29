@@ -40,6 +40,7 @@ struct Server {
 } server;
 int saves=0,reboots=0; bool saveOk=true;
 bool vehicleProfileValid(uint8_t p){return p==1;}
+bool vehicleProfileUsesYlTopology(uint8_t p){return p==VEHICLE_MODEL_YL;}
 uint8_t vehicleProfileDefaultTopology(uint8_t){return 1;}
 bool vehicleProfileTopologyValid(uint8_t p,uint8_t t){return p==1&&t==1;}
 uint8_t vehicleProfileDefaultTurn(uint8_t){return 1;}
